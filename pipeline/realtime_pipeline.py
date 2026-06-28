@@ -1,60 +1,69 @@
 import json
 import time
-from pipeline.extract.extraction import KafkaExtractor
-from pipeline.transform.transformation import DataTransformer
-from pipeline.load.loading import ClickHouseLoader
-from typing import List, Dict, Any, Optional
+import threading
+from confluent_kafka import Consumer
+
 
 class RealTimeETLPipeline:
-    """Coordinates Extractor, Transformer, and Loader with micro-batching."""
-    def __init__(self, extractor: KafkaExtractor, transformer: DataTransformer, loader: ClickHouseLoader, 
-                 batch_size: int = 500, max_wait_seconds: float = 2.0):
+    """
+    Real-Time Streaming ETL Pipeline
+    Kafka → Transform → ClickHouse
+    """
+
+    def __init__(self, extractor, transformer, loader):
         self.extractor = extractor
         self.transformer = transformer
         self.loader = loader
-        
-        # Micro-batch configurations
-        self.batch_size = batch_size
-        self.max_wait_seconds = max_wait_seconds
-        
-        # State tracking buffers
-        self.batch_buffer: List[Dict[str, Any]] = []
-        self.last_flush_time = time.time()
+        self._stop_event = threading.Event()
 
     def run(self):
-        """Starts the infinite real-time ETL execution loop."""
-        print("🚀 Real-Time ETL Pipeline Controller Running...")
-        try:
-            while True:
-                # 1. EXTRACT
-                raw_payload = self.extractor.extract_single_message()
-                
-                if raw_payload:
-                    # 2. TRANSFORM
-                    transformed_row = self.transformer.transform(raw_payload)
-                    if transformed_row:
-                        self.batch_buffer.append(transformed_row)
+        print("🚀 Starting Real-Time ETL Pipeline...")
 
-                # 3. LOAD (Evaluate triggers for micro-batch flushing)
-                current_time = time.time()
-                time_since_flush = current_time - self.last_flush_time
-                
-                if len(self.batch_buffer) >= self.batch_size or (time_since_flush >= self.max_wait_seconds and self.batch_buffer):
-                    print(f"⚡ Flushing {len(self.batch_buffer)} records to ClickHouse...")
-                    self.loader.load_batch(self.batch_buffer)
-                    
-                    # Reset buffers
-                    self.batch_buffer.clear()
-                    self.last_flush_time = current_time
+        # Start background flush timer thread
+        flush_thread = threading.Thread(target=self._flush_loop, daemon=True)
+        flush_thread.start()
+
+        # Initialize ClickHouse sink
+        self.loader.open(None)
+
+        # Connect Kafka consumer
+        consumer = Consumer(self.extractor.config)
+        consumer.subscribe(self.extractor.topics)
+        print(f"📥 Connected and streaming from topics: {self.extractor.topics}")
+        print("🛸 Pipeline running...")
+
+        try:
+            while not self._stop_event.is_set():
+                msg = consumer.poll(timeout=0.5)
+
+                if msg is None:
+                    continue
+                if msg.error():
+                    print(f"Kafka Error: {msg.error()}")
+                    continue
+
+                try:
+                    raw = json.loads(msg.value().decode('utf-8'))
+                except Exception as e:
+                    print(f"Error parsing message: {e}")
+                    continue
+
+                transformed = self.transformer.transform(raw)
+                if transformed is None:
+                    continue
+
+                self.loader.map(transformed)
 
         except KeyboardInterrupt:
-            print("\n🛑 Pipeline gracefully interrupted.")
+            pass
         finally:
-            self.shutdown()
+            self._stop_event.set()
+            print("🔄 Flushing remaining buffer to ClickHouse...")
+            self.loader.close()
+            consumer.close()
+            print("✅ Pipeline shut down cleanly.")
 
-    def shutdown(self):
-        print("🧹 Cleaning up and flushing remaining queues...")
-        if self.batch_buffer:
-            self.loader.load_batch(self.batch_buffer)
-        self.extractor.close()
-        print("🏁 ETL Pipeline completely shut down.")
+    def _flush_loop(self):
+        while not self._stop_event.is_set():
+            time.sleep(self.loader.flush_interval_ms / 1000)
+            self.loader.flush()

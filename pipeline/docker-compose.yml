@@ -39,17 +39,16 @@ services:
     networks:
       - kafka-net
 
-  # 1. Added ClickHouse Server
   clickhouse:
     image: clickhouse/clickhouse-server:latest
     container_name: clickhouse
     hostname: clickhouse
     ports:
-      - "8123:8123" # HTTP interface (used by Python ClickHouse clients)
-      - "9000:9000" # Native client port
+      - "8123:8123"
+      - "9000:9000"
     environment:
-      - CLICKHOUSE_USER=admin          # Explicitly set username
-      - CLICKHOUSE_PASSWORD=adminpassword  # Explicitly set password
+      - CLICKHOUSE_USER=admin
+      - CLICKHOUSE_PASSWORD=adminpassword
     ulimits:
       nofile:
         soft: 262144
@@ -57,14 +56,25 @@ services:
     networks:
       - kafka-net
 
-  # 2. Added Grafana
-  grafana:
-    image: grafana/grafana:latest
-    container_name: grafana
+  superset:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: superset
+    user: "root"
     ports:
-      - "3000:3000" # Grafana Web UI
+      - "8088:8088"
+    volumes:
+      - superset_home:/app/superset_home
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin # Default login is admin/admin
+      - SUPERSET_SECRET_KEY=a_very_long_random_string_for_production_security_123456
+    command: >
+      bash -c "
+        superset db upgrade &&
+        superset fab create-admin --username admin --firstname Admin --lastname User --email admin@localhost --password admin123 &&
+        superset init &&
+        gunicorn --bind 0.0.0.0:8088 --workers 2 --timeout 120 --limit-request-line 0 --limit-request-field_size 0 'superset.app:create_app()'
+      "
     depends_on:
       - clickhouse
     networks:
@@ -72,3 +82,6 @@ services:
 
 networks:
   kafka-net:
+
+volumes:
+  superset_home:
